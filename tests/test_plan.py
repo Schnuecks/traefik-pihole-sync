@@ -120,3 +120,21 @@ def test_switch_to_cname_replaces_managed_a_record():
     new = Record(CNAME, "x.example.com", "proxy.example.com")
     plan = build_plan({new}, {old}, {old}, {}, 3)
     assert plan.delete == [old] and plan.add == [new]
+
+
+def test_manual_matching_record_blocks_adding_sibling_record():
+    existing = {a("x.example.com")}
+    desired = {a("x.example.com"), Record(AAAA, "x.example.com", IP6)}
+    plan = build_plan(desired, existing, set(), {}, 3)
+    assert plan.add == []
+    assert plan.conflicts == {"x.example.com"}
+
+
+def test_foreign_record_prevents_deleting_managed_record_during_target_change():
+    old = a("x.example.com", "10.0.0.9")
+    new = a("x.example.com")
+    foreign = Record(AAAA, "x.example.com", "fd00::99")
+    plan = build_plan({new}, {old, foreign}, {old}, {}, 3)
+    assert plan.add == []
+    assert plan.delete == []
+    assert plan.conflicts == {"x.example.com"}

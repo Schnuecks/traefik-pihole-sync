@@ -6,7 +6,7 @@ import argparse
 import logging
 import os
 import signal
-import sys
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -28,7 +28,7 @@ class FailureLog:
 
     def failed(self, source: str, message: str) -> None:
         if source not in self.failing:
-            self.failing[source] = time.time()
+            self.failing[source] = time.monotonic()
             log.warning("%s (further failures are only logged at DEBUG)", message)
         else:
             log.debug(message)
@@ -36,7 +36,7 @@ class FailureLog:
     def ok(self, source: str) -> None:
         since = self.failing.pop(source, None)
         if since is not None:
-            log.info("%s is reachable again (after %.0fs)", source, time.time() - since)
+            log.info("%s is reachable again (after %.0fs)", source, time.monotonic() - since)
 
 
 @dataclass
@@ -45,7 +45,6 @@ class Instance:
     managed: set[Record]
     missing: dict[Record, int] = field(default_factory=dict)
     warned_conflicts: set[str] = field(default_factory=set)
-    existing_count: int = 0
 
     @property
     def url(self) -> str:
@@ -54,19 +53,27 @@ class Instance:
 
 class Syncer:
     def __init__(
-        self, cfg: Config, traefik: TraefikClient, instances: list[Instance], st: state.State
+        self,
+        cfg: Config,
+        traefik: TraefikClient,
+        instances: list[Instance],
+        st: state.State,
+        stop_event: threading.Event | None = None,
     ):
         self.cfg = cfg
         self.traefik = traefik
         self.instances = instances
         self.state = st
+        self.stop_event = stop_event or threading.Event()
         self.failures = FailureLog()
         self.desired_count = 0
 
     @classmethod
-    def from_config(cls, cfg: Config) -> Syncer:
+    def from_config(cls, cfg: Config, stop_event: threading.Event | None = None) -> Syncer:
         urls = [p.url for p in cfg.piholes]
         st, migrated = state.load(cfg.state_file, urls, cfg.target_ip)
+        if not cfg.dry_run:
+            state.check_writable(cfg.state_file)
         instances = [
             Instance(
                 client=PiholeClient(
@@ -80,7 +87,13 @@ class Syncer:
             )
             for p in cfg.piholes
         ]
-        syncer = cls(cfg, TraefikClient(cfg.traefik_url, cfg.request_timeout), instances, st)
+        syncer = cls(
+            cfg,
+            TraefikClient(cfg.traefik_url, cfg.request_timeout),
+            instances,
+            st,
+            stop_event=stop_event,
+        )
         if migrated and not cfg.dry_run:
             syncer.save_state()
         return syncer
@@ -117,21 +130,37 @@ class Syncer:
 
         success, changes = True, 0
         for inst in self.instances:
+            if self.stop_event.is_set():
+                return False, changes
             try:
-                changes += self.sync_instance(inst, desired)
-                self.failures.ok(inst.url)
+                inst_changes, errors = self.sync_instance(inst, desired)
+                changes += inst_changes
             except Exception as e:
                 success = False
                 self.failures.failed(inst.url, f"Sync with Pi-hole {inst.url} failed: {e}")
+                continue
+            if self.stop_event.is_set():
+                return False, changes
+            if errors:
+                success = False
+                self.failures.failed(
+                    inst.url,
+                    f"Sync with Pi-hole {inst.url} failed "
+                    f"({len(errors)} write error(s): {errors[0]})",
+                )
+            else:
+                self.failures.ok(inst.url)
         return success, changes
 
-    def sync_instance(self, inst: Instance, desired: set[Record]) -> int:
+    def sync_instance(self, inst: Instance, desired: set[Record]) -> tuple[int, list[str]]:
         existing = inst.client.get_records()
-        inst.existing_count = len(existing)
         plan = build_plan(desired, existing, inst.managed, inst.missing, self.cfg.delete_threshold)
         dry = self.cfg.dry_run
         tag = " (dry run)" if dry else ""
         changes = 0
+        errors: list[str] = []
+        failed_deletes: set[str] = set()
+        already_failing = inst.url in self.failures.failing
 
         new_conflicts = plan.conflicts - inst.warned_conflicts
         for name in sorted(new_conflicts):
@@ -153,41 +182,72 @@ class Syncer:
                 )
         inst.missing = dict(plan.deferred)
 
-        for record in plan.forget:
-            log.info("%s: %s is already gone from Pi-hole, forgetting it%s", inst.url, record, tag)
-            if not dry:
+        try:
+            for record in plan.forget:
+                log.info(
+                    "%s: %s is already gone from Pi-hole, forgetting it%s", inst.url, record, tag
+                )
+                if not dry:
+                    inst.managed.discard(record)
+                    changes += 1
+
+            for record in plan.delete:
+                if self.stop_event.is_set():
+                    break
+                log.info("%s: delete %s%s", inst.url, record, tag)
+                if dry:
+                    continue
+                try:
+                    inst.client.delete_record(record)
+                except Exception as e:
+                    errors.append(f"deleting {record}: {e}")
+                    failed_deletes.add(record.name)
+                    log.log(
+                        logging.DEBUG if already_failing else logging.ERROR,
+                        "%s: deleting %s failed: %s",
+                        inst.url,
+                        record,
+                        e,
+                    )
+                    continue
                 inst.managed.discard(record)
                 changes += 1
+                if self.cfg.write_delay > 0 and self.stop_event.wait(self.cfg.write_delay):
+                    break
 
-        for record in plan.delete:
-            log.info("%s: delete %s%s", inst.url, record, tag)
-            if dry:
-                continue
-            try:
-                inst.client.delete_record(record)
-            except Exception as e:
-                log.error("%s: deleting %s failed: %s", inst.url, record, e)
-                continue
-            inst.managed.discard(record)
-            changes += 1
-            time.sleep(self.cfg.write_delay)
-
-        for record in plan.add:
-            log.info("%s: add %s%s", inst.url, record, tag)
-            if dry:
-                continue
-            try:
-                inst.client.add_record(record)
-            except Exception as e:
-                log.error("%s: adding %s failed: %s", inst.url, record, e)
-                continue
-            inst.managed.add(record)
-            changes += 1
-            time.sleep(self.cfg.write_delay)
-
-        if changes:
-            self.save_state()
-        return changes
+            for record in plan.add:
+                if self.stop_event.is_set():
+                    break
+                if record.name in failed_deletes:
+                    log.debug(
+                        "%s: skipping add %s because deleting the previous record failed",
+                        inst.url,
+                        record,
+                    )
+                    continue
+                log.info("%s: add %s%s", inst.url, record, tag)
+                if dry:
+                    continue
+                try:
+                    inst.client.add_record(record)
+                except Exception as e:
+                    errors.append(f"adding {record}: {e}")
+                    log.log(
+                        logging.DEBUG if already_failing else logging.ERROR,
+                        "%s: adding %s failed: %s",
+                        inst.url,
+                        record,
+                        e,
+                    )
+                    continue
+                inst.managed.add(record)
+                changes += 1
+                if self.cfg.write_delay > 0 and self.stop_event.wait(self.cfg.write_delay):
+                    break
+        finally:
+            if changes:
+                self.save_state()
+        return changes, errors
 
     def logout(self) -> None:
         for inst in self.instances:
@@ -206,10 +266,15 @@ def healthcheck(env=os.environ) -> int:
     """Exit code 0 if the last successful sync is recent enough."""
     path = env.get("HEALTH_FILE", "").strip() or DEFAULT_HEALTH_FILE
     try:
-        interval = int(env.get("SYNC_INTERVAL", "60"))
-        max_age = int(env.get("HEALTH_MAX_AGE", "") or max(300, 3 * interval))
+        interval = int(env.get("SYNC_INTERVAL", "").strip() or "60")
     except ValueError:
-        max_age = 300
+        interval = 60
+    default_max_age = max(300, 3 * max(interval, 1))
+    raw_max_age = env.get("HEALTH_MAX_AGE", "").strip()
+    try:
+        max_age = int(raw_max_age) if raw_max_age else default_max_age
+    except ValueError:
+        max_age = default_max_age
     try:
         age = time.time() - os.path.getmtime(path)
     except OSError:
@@ -222,11 +287,12 @@ def healthcheck(env=os.environ) -> int:
     return 0
 
 
-def run_loop(syncer: Syncer, cfg: Config) -> None:
-    last_heartbeat = time.time()
+def run_loop(syncer: Syncer, cfg: Config, stop_event: threading.Event | None = None) -> None:
+    stop = stop_event or syncer.stop_event
+    last_heartbeat = time.monotonic()
     cycles = changes_total = 0
-    while True:
-        started = time.time()
+    while not stop.is_set():
+        started = time.monotonic()
         try:
             ok, changes = syncer.run_once()
         except Exception:
@@ -237,7 +303,7 @@ def run_loop(syncer: Syncer, cfg: Config) -> None:
             cycles += 1
             changes_total += changes
 
-        if cfg.heartbeat > 0 and time.time() - last_heartbeat >= cfg.heartbeat:
+        if cfg.heartbeat > 0 and time.monotonic() - last_heartbeat >= cfg.heartbeat:
             managed = sum(len(i.managed) for i in syncer.instances)
             msg = (
                 f"Status: {cycles} successful cycle(s), {changes_total} change(s) | "
@@ -246,11 +312,11 @@ def run_loop(syncer: Syncer, cfg: Config) -> None:
             if syncer.failures.failing:
                 msg += f" | failing: {', '.join(syncer.failures.failing)}"
             log.info(msg)
-            last_heartbeat = time.time()
+            last_heartbeat = time.monotonic()
             cycles = changes_total = 0
 
-        log.debug("Cycle took %.2fs, next in %ds", time.time() - started, cfg.interval)
-        time.sleep(cfg.interval)
+        log.debug("Cycle took %.2fs, next in %ds", time.monotonic() - started, cfg.interval)
+        stop.wait(cfg.interval)
 
 
 def describe(cfg: Config) -> str:
@@ -311,15 +377,17 @@ def main(argv: list[str] | None = None) -> int:
         return healthcheck()
 
     logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
     # requests/urllib3 log every connection at DEBUG; keep them quiet.
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
+    stop_event = threading.Event()
     try:
         cfg = load()
-        syncer = Syncer.from_config(cfg)
+        logging.getLogger().setLevel(cfg.log_level)
+        syncer = Syncer.from_config(cfg, stop_event=stop_event)
     except (ConfigError, state.StateError) as e:
         log.error("%s", e)
         return 2
@@ -327,15 +395,15 @@ def main(argv: list[str] | None = None) -> int:
     log.info(describe(cfg))
     for message in startup_warnings(cfg):
         log.warning(message)
-    # docker stop sends SIGTERM: exit through the finally block to log out of Pi-hole.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # docker stop sends SIGTERM: signal the loop to stop cleanly, persist state and log out.
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     try:
         if args.once:
             ok, _ = syncer.run_once()
             if ok:
                 touch(cfg.health_file)
             return 0 if ok else 1
-        run_loop(syncer, cfg)
+        run_loop(syncer, cfg, stop_event=stop_event)
     except KeyboardInterrupt:
         pass
     finally:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from .records import CNAME, A
+from .traefik import is_valid_hostname
 
 DEFAULT_STATE_FILE = "/data/state.json"
 # Inside the container /tmp belongs to the app user only.
@@ -15,6 +18,7 @@ DEFAULT_HEALTH_FILE = "/tmp/traefik-pihole-sync.health"  # nosec B108
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
+_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"}
 
 
 class ConfigError(ValueError):
@@ -84,9 +88,19 @@ def parse_float(name: str, value: str | None, default: float) -> float:
         result = float(value)
     except ValueError:
         raise ConfigError(f"{name} must be a number, got {value!r}") from None
-    if result < 0:
-        raise ConfigError(f"{name} must be >= 0, got {result}")
+    if not math.isfinite(result) or result < 0:
+        raise ConfigError(f"{name} must be a finite number >= 0, got {value!r}")
     return result
+
+
+def parse_log_level(value: str | None) -> str:
+    if value is None or value.strip() == "":
+        return "INFO"
+    level = value.strip().upper()
+    if level not in _LOG_LEVELS:
+        allowed = ", ".join(sorted(_LOG_LEVELS))
+        raise ConfigError(f"LOG_LEVEL must be one of {allowed}, got {value!r}")
+    return level
 
 
 def parse_list(value: str | None) -> list[str]:
@@ -160,10 +174,29 @@ def _ip(name: str, value: str | None, version: int) -> str | None:
     return str(ip)
 
 
+def _validate_url(name: str, url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ConfigError(f"{name} must be an http:// or https:// URL, got {url!r}")
+    return url.rstrip("/")
+
+
+def _is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def load(env: Mapping[str, str] | None = None) -> Config:
     env = os.environ if env is None else env
 
-    urls = [u.rstrip("/") for u in parse_list(env.get("PIHOLE_URL"))]
+    traefik_url = _validate_url(
+        "TRAEFIK_API_URL", env.get("TRAEFIK_API_URL", "http://traefik:8080").strip()
+    )
+
+    urls = [_validate_url("PIHOLE_URL", u) for u in parse_list(env.get("PIHOLE_URL"))]
     if not urls:
         raise ConfigError("PIHOLE_URL is required (comma-separated for several Pi-holes)")
     if len(set(urls)) != len(urls):
@@ -178,6 +211,8 @@ def load(env: Mapping[str, str] | None = None) -> Config:
     target_ip = _ip("TARGET_IP", env.get("TARGET_IP"), 4)
     target_ipv6 = _ip("TARGET_IPV6", env.get("TARGET_IPV6"), 6)
     cname_target = env.get("CNAME_TARGET", "").strip().lower().rstrip(".") or None
+    if cname_target and (not is_valid_hostname(cname_target) or _is_ip(cname_target)):
+        raise ConfigError(f"CNAME_TARGET must be a valid hostname, got {cname_target!r}")
 
     if record_type == A and not (target_ip or target_ipv6):
         raise ConfigError("RECORD_TYPE=A needs TARGET_IP and/or TARGET_IPV6")
@@ -191,7 +226,22 @@ def load(env: Mapping[str, str] | None = None) -> Config:
     all_domains = "*" in domain_list
     if all_domains and len(domain_list) > 1:
         raise ConfigError("DOMAINS=* cannot be combined with other domains")
-    domains = tuple(sorted({d.lower().strip(".") for d in domain_list if d.strip(".*")}))
+    if all_domains:
+        domains: tuple[str, ...] = ()
+    else:
+        cleaned: set[str] = set()
+        for entry in domain_list:
+            d = entry.lower().strip(".")
+            if "*" in d:
+                suggestion = d.lstrip("*.")
+                hint = f" (write {suggestion!r} instead)" if suggestion else ""
+                raise ConfigError(f"DOMAINS does not use wildcards: {entry!r}{hint}")
+            if not d:
+                continue
+            if not is_valid_hostname(d):
+                raise ConfigError(f"DOMAINS contains an invalid domain: {entry!r}")
+            cleaned.add(d)
+        domains = tuple(sorted(cleaned))
     if not domains and not all_domains:
         raise ConfigError(
             "DOMAINS is required: list the domains to sync (e.g. DOMAINS=example.com), "
@@ -202,7 +252,7 @@ def load(env: Mapping[str, str] | None = None) -> Config:
     default_health_age = max(300, 3 * interval)
 
     return Config(
-        traefik_url=env.get("TRAEFIK_API_URL", "http://traefik:8080").strip().rstrip("/"),
+        traefik_url=traefik_url,
         piholes=piholes,
         record_type=record_type,
         target_ip=target_ip,
@@ -225,5 +275,5 @@ def load(env: Mapping[str, str] | None = None) -> Config:
         write_delay=parse_float("WRITE_DELAY", env.get("WRITE_DELAY"), 0.5),
         max_retries=parse_int("MAX_RETRIES", env.get("MAX_RETRIES"), 5, minimum=1),
         request_timeout=parse_int("REQUEST_TIMEOUT", env.get("REQUEST_TIMEOUT"), 10, minimum=1),
-        log_level=(env.get("LOG_LEVEL", "INFO").strip().upper() or "INFO"),
+        log_level=parse_log_level(env.get("LOG_LEVEL")),
     )

@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 
 from traefik_pihole_sync import pihole, traefik
 from traefik_pihole_sync.plan import build_plan
-from traefik_pihole_sync.records import A, Record
+from traefik_pihole_sync.records import AAAA, CNAME, A, Record
 
 FUZZ = settings(max_examples=2000, deadline=None, suppress_health_check=list(HealthCheck))
 
@@ -54,8 +54,21 @@ def test_filter_hosts_stays_inside_domains(names, raw_domains, include_apex):
 
 
 names = st.sampled_from(["a.example.com", "b.example.com", "c.example.com"])
-addresses = st.sampled_from(["192.0.2.1", "192.0.2.2"])
-records = st.builds(lambda name, ip: Record(A, name, ip), names, addresses)
+records = st.one_of(
+    st.builds(
+        lambda name, ip: Record(A, name, ip), names, st.sampled_from(["192.0.2.1", "192.0.2.2"])
+    ),
+    st.builds(
+        lambda name, ip: Record(AAAA, name, ip),
+        names,
+        st.sampled_from(["2001:db8::1", "2001:db8::2"]),
+    ),
+    st.builds(
+        lambda name, target: Record(CNAME, name, target),
+        names,
+        st.sampled_from(["p1.example.com", "p2.example.com"]),
+    ),
+)
 
 
 @FUZZ
@@ -71,5 +84,5 @@ def test_plan_never_touches_foreign_records(data):
     assert set(plan.delete) <= managed
     assert set(plan.forget) <= managed
     # Nothing is added to a name that carries records the tool did not create
-    foreign = {r.name for r in existing if r not in managed and r not in desired}
+    foreign = {r.name for r in existing if r not in managed}
     assert not {r.name for r in plan.add} & foreign

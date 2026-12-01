@@ -20,7 +20,7 @@ _MATCHER = {
     "HostSNI": re.compile(r"\bHostSNI\s*\(([^)]*)\)"),
 }
 _VALUE = re.compile(r"`([^`]*)`|\"([^\"]*)\"")
-_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)\Z")
 
 
 def is_valid_hostname(name: str) -> bool:

@@ -22,10 +22,17 @@ from traefik_pihole_sync.traefik import TraefikClient, extract_hosts, filter_hos
         ("", set()),
         ("Host(`not a host`)", set()),
         ("Host(`a.example.com.`)", {"a.example.com"}),
+        ("Host(`a.example.com\n.`)", set()),
     ],
 )
 def test_extract_hosts(rule, expected):
     assert extract_hosts(rule) == expected
+
+
+def test_is_valid_hostname_rejects_trailing_newline():
+    from traefik_pihole_sync.traefik import is_valid_hostname
+
+    assert not is_valid_hostname("a.example.com\n")
 
 
 def test_extract_hostsni():

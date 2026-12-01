@@ -105,3 +105,12 @@ def test_invalid_records_raise_state_error(tmp_path, piholes):
     path.write_text(json.dumps({"version": 2, "piholes": piholes}))
     with pytest.raises(state.StateError):
         state.load(str(path), URLS, "10.0.0.1")
+
+
+def test_check_writable_rejects_unwritable_directory(tmp_path, monkeypatch):
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(state.tempfile, "NamedTemporaryFile", deny)
+    with pytest.raises(state.StateError, match="not writable"):
+        state.check_writable(str(tmp_path / "state.json"))

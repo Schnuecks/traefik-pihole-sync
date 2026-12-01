@@ -29,8 +29,8 @@ env:
 
 jobs:
   changes:
-    # Only docs changed (Markdown, docs/, licence, issue templates)? Then tests, browser test and
-    # image are skipped; GitHub counts skipped required checks as passed. Tags always run everything.
+    # Only docs changed (Markdown, docs/, licence, issue templates)? Then tests and image are
+    # skipped; GitHub counts skipped required checks as passed. Tags always run everything.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -96,6 +96,40 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
         if: contains(env.PLATFORMS, 'arm')
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      # Build and verify the amd64 image before pushing anything to GHCR
+      # (the arm64 packages are the same)
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: traefik-pihole-sync:scan
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm traefik-pihole-sync:scan --version
+          docker run --rm --entrypoint id traefik-pihole-sync:scan -u | grep -qx 10001
+      # Overview of critical and high vulnerabilities that have a fix …
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: traefik-pihole-sync:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: table
+          exit-code: "0"
+      # … only critical ones fail the job; "high" in the base image should not block a
+      # release until Debian has caught up (Dependabot then proposes the new base image)
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: traefik-pihole-sync:scan
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         if: steps.release.outputs.push == 'true'
         with:
@@ -121,39 +155,6 @@ jobs:
           sbom: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # Load the amd64 image from the cache for the smoke test and the scan
-      # (the arm64 packages are the same)
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: traefik-pihole-sync:scan
-          provenance: false
-          sbom: false
-          cache-from: type=gha
-      - name: Smoke test
-        run: |
-          docker run --rm traefik-pihole-sync:scan --version
-          docker run --rm --entrypoint id traefik-pihole-sync:scan -u | grep -qx 10001
-      # Overview of critical and high vulnerabilities that have a fix …
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
-        with:
-          image-ref: traefik-pihole-sync:scan
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: table
-          exit-code: "0"
-      # … only critical ones fail the job; "high" in the base image should not block a
-      # release until Debian has caught up (Dependabot then proposes the new base image)
-      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
-        with:
-          image-ref: traefik-pihole-sync:scan
-          severity: CRITICAL
-          ignore-unfixed: true
-          format: table
-          exit-code: "1"
-          skip-setup-trivy: true
 
   release:
     # Creates the GitHub release from the matching CHANGELOG section

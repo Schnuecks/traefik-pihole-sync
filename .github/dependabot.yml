@@ -37,7 +37,7 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # Base image in the Dockerfile (python:3.12-slim)
+  # Base image in the Dockerfile (python:3.15-slim)
   - package-ecosystem: docker
     directory: "/"
     schedule:
