@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- Failed Pi-hole record writes now fail the sync cycle instead of leaving the health check green and `--once` exiting with `0`. Repeated write failures are deduplicated in the log, and adding a replacement record is skipped if deleting the previous record failed.
+- Stopping the container (`SIGTERM`) during a sync cycle now persists already written records to the state file before logging out of Pi-hole.
+- Startup now checks that the state directory is writable (unless `DRY_RUN=true`) before writing anything to Pi-hole.
+- `DOMAINS` now rejects wildcard entries such as `*.example.com` and invalid domain names instead of silently matching nothing. `CNAME_TARGET`, `PIHOLE_URL`, `TRAEFIK_API_URL`, `WRITE_DELAY` and `LOG_LEVEL` are validated on startup as well, and an empty `LOG_LEVEL` falls back to `INFO`.
+- Hostname validation no longer accepts a trailing newline before a dot.
+- Names with a manual record are no longer touched even when the manual record matches one of several desired records, and managed records are no longer deleted during a target change when a foreign record blocks adding the replacement.
+- `logout()` suppresses `InsecureRequestWarning` when `PIHOLE_VERIFY_TLS=false`, `Retry-After: nan` is ignored, and `authenticate()` checks `session.valid` and avoids repeating login calls when Pi-hole does not issue a session ID.
+- `--healthcheck` keeps an explicit `HEALTH_MAX_AGE` even if `SYNC_INTERVAL` is empty.
+- Release CI runs the container smoke test and Trivy vulnerability gate before pushing the multi-arch image to GHCR.
+
 ## 2.0.3
 
 ### Security

@@ -210,8 +210,47 @@ def test_insecure_warning_stays_local():
 
     from urllib3.exceptions import InsecureRequestWarning
 
+    responses.post(f"{URL}/api/auth", json=AUTH)
     responses.get(f"{URL}/api/config/dns/hosts", json=dns("hosts", []))
     responses.get(f"{URL}/api/config/dns/cnameRecords", json=dns("cnameRecords", []))
-    client(password="", verify_tls=False).get_records()
+    responses.delete(f"{URL}/api/auth", status=204)
+    c = client(verify_tls=False)
+    c.get_records()
+    c.logout()
     # The process-wide filter must not be changed by the client.
     assert not any(f[2] is InsecureRequestWarning and f[0] == "ignore" for f in warnings.filters)
+
+
+@responses.activate
+def test_retry_after_nan_uses_default(monkeypatch):
+    waits = []
+    monkeypatch.setattr("traefik_pihole_sync.pihole.time.sleep", waits.append)
+    responses.post(f"{URL}/api/auth", json=AUTH)
+    responses.put(
+        f"{URL}/api/config/dns/hosts/10.0.0.1%20a.example.com",
+        status=429,
+        headers={"Retry-After": "nan"},
+    )
+    responses.put(f"{URL}/api/config/dns/hosts/10.0.0.1%20a.example.com", status=201)
+    client().add_record(Record(A, "a.example.com", "10.0.0.1"))
+    assert waits == [30.0]
+
+
+@responses.activate
+def test_auth_invalid_session_raises():
+    responses.post(
+        f"{URL}/api/auth",
+        json={"session": {"valid": False, "sid": None, "message": "totp required"}},
+    )
+    with pytest.raises(PiholeError, match="totp required"):
+        client().get_records()
+
+
+@responses.activate
+def test_auth_without_sid_does_not_repeat_login():
+    responses.post(f"{URL}/api/auth", json={"session": {"valid": True, "sid": None}})
+    responses.get(f"{URL}/api/config/dns/hosts", json=dns("hosts", []))
+    responses.get(f"{URL}/api/config/dns/cnameRecords", json=dns("cnameRecords", []))
+    c = client()
+    assert c.get_records() == set()
+    assert sum("/api/auth" in call.request.url for call in responses.calls) == 1

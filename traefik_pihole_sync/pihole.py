@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 import warnings
 from urllib.parse import quote
@@ -66,6 +67,7 @@ class PiholeClient:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.sid: str | None = None
+        self._auth_skipped = False
         self.session = session or requests.Session()
         self.session.verify = verify_tls
 
@@ -102,6 +104,8 @@ class PiholeClient:
                     wait = float(resp.headers.get("Retry-After", 30))
                 except ValueError:
                     wait = 30.0
+                if not math.isfinite(wait):
+                    wait = 30.0
                 wait = min(max(wait, 0.0), MAX_RETRY_AFTER)
                 log.warning("Pi-hole rate limit (429) on %s %s, waiting %.0fs", method, url, wait)
                 last_error = PiholeError("rate limited")
@@ -126,21 +130,33 @@ class PiholeClient:
         if resp.status_code == 401:
             raise PiholeError(f"{self.base_url}: authentication failed (wrong password?)")
         resp.raise_for_status()
-        session = resp.json().get("session", {})
+        session = resp.json().get("session") or {}
+        if session.get("valid") is False:
+            msg = session.get("message") or "session rejected"
+            raise PiholeError(f"{self.base_url}: authentication failed ({msg})")
         self.sid = session.get("sid")
         if self.sid:
+            self._auth_skipped = False
             log.info("Authenticated at %s", self.base_url)
+        else:
+            self._auth_skipped = True
+            log.debug(
+                "Pi-hole %s did not issue a session ID, continuing without auth", self.base_url
+            )
 
     def logout(self) -> None:
         if not self.sid:
             return
         try:
-            self.session.delete(
-                f"{self.base_url}/api/auth",
-                headers=self._headers(),
-                timeout=5,
-                allow_redirects=False,
-            )
+            with warnings.catch_warnings():
+                if self.session.verify is False:
+                    warnings.simplefilter("ignore", InsecureRequestWarning)
+                self.session.delete(
+                    f"{self.base_url}/api/auth",
+                    headers=self._headers(),
+                    timeout=5,
+                    allow_redirects=False,
+                )
             log.info("Logged out from %s", self.base_url)
         except requests.RequestException as e:
             log.warning("Logout from %s failed: %s", self.base_url, e)
@@ -152,7 +168,7 @@ class PiholeClient:
 
     def _request(self, method: str, path: str) -> requests.Response:
         url = f"{self.base_url}/api/{path}"
-        if self._password and not self.sid:
+        if self._password and not self.sid and not self._auth_skipped:
             self.authenticate()
         resp = self._send(method, url, headers=self._headers())
         if resp.status_code == 401:
@@ -160,6 +176,7 @@ class PiholeClient:
                 raise PiholeError(f"{self.base_url}: authentication required, set PIHOLE_PASSWORD")
             log.info("Pi-hole session at %s expired, re-authenticating", self.base_url)
             self.sid = None
+            self._auth_skipped = False
             self.authenticate()
             resp = self._send(method, url, headers=self._headers())
         return resp

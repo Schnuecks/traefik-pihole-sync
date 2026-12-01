@@ -77,7 +77,7 @@ def build_plan(
     """
     plan = Plan()
     desired_names = {r.name for r in desired}
-    foreign_names = {r.name for r in existing if r not in managed and r not in desired}
+    foreign_names = {r.name for r in existing if r not in managed}
 
     for record in sorted(desired - existing):
         if record.name in foreign_names:
@@ -86,7 +86,10 @@ def build_plan(
             plan.add.append(record)
 
     for record in sorted(managed - desired):
-        if record.name not in desired_names:
+        if record.name in desired_names:
+            if record.name in foreign_names and record in existing:
+                continue
+        else:
             count = missing.get(record, 0) + 1
             if count < delete_threshold:
                 plan.deferred[record] = count

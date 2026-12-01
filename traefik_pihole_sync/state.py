@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 
 from .records import A, Record
 
@@ -106,6 +107,20 @@ def load(path: str, pihole_urls: list[str], target_ip: str | None) -> tuple[Stat
     return state, migrated
 
 
+def check_writable(path: str) -> None:
+    """Verify that the state directory is writable before modifying Pi-hole."""
+    directory = os.path.dirname(path) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".write-check-"):
+            pass
+    except OSError as e:
+        raise StateError(
+            f"state directory {directory} is not writable ({e.strerror or e}); "
+            "check directory ownership and permissions"
+        ) from None
+
+
 def save(path: str, state: State) -> None:
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
@@ -113,4 +128,6 @@ def save(path: str, state: State) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(to_json(state), f, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)

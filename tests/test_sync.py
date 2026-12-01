@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import threading
 import time
 
 import pytest
@@ -31,6 +32,8 @@ class FakePihole:
         self.base_url = url
         self.records = set(records)
         self.fail = False
+        self.fail_add = False
+        self.fail_delete = False
         self.logged_out = False
 
     def get_records(self):
@@ -39,9 +42,13 @@ class FakePihole:
         return set(self.records)
 
     def add_record(self, record):
+        if self.fail_add:
+            raise RuntimeError("HTTP 403 app_sudo disabled")
         self.records.add(record)
 
     def delete_record(self, record):
+        if self.fail_delete:
+            raise RuntimeError("HTTP 403 app_sudo disabled")
         self.records.discard(record)
 
     def logout(self):
@@ -253,6 +260,69 @@ def test_startup_warnings(tmp_path):
     assert any("INCLUDE_APEX" in m for m in star)
     insecure = load({**BASE_ENV, "DOMAINS": "example.com", "PIHOLE_VERIFY_TLS": "false"})
     assert any("PIHOLE_VERIFY_TLS=false" in m for m in main.startup_warnings(insecure))
+
+
+def test_write_failure_fails_cycle_and_deduplicates_logs(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    ph = FakePihole("http://p1")
+    ph.fail_add = True
+    syncer, _, _ = make(tmp_path, {"a.example.com"}, piholes=[ph])
+    for _ in range(3):
+        ok, changes = syncer.run_once()
+        assert not ok and changes == 0
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(errors) == 1
+    assert len(warnings) == 1
+    ph.fail_add = False
+    ok, changes = syncer.run_once()
+    assert ok and changes == 1
+    assert any("reachable again" in r.message for r in caplog.records)
+
+
+def test_failed_delete_skips_replacement_add(tmp_path):
+    old = Record(A, "a.example.com", "10.0.0.9")
+    ph = FakePihole("http://p1", {old})
+    ph.fail_delete = True
+    syncer, _, _ = make(tmp_path, {"a.example.com"}, piholes=[ph])
+    syncer.instances[0].managed = {old}
+    ok, changes = syncer.run_once()
+    assert not ok and changes == 0
+    assert ph.records == {old}
+
+
+def test_stop_event_persists_partial_writes(tmp_path):
+    stop = threading.Event()
+
+    class StoppingPihole(FakePihole):
+        def add_record(self, record):
+            super().add_record(record)
+            stop.set()
+
+    ph = StoppingPihole("http://p1")
+    syncer, _, _ = make(tmp_path, {"a.example.com", "b.example.com"}, piholes=[ph])
+    syncer.stop_event = stop
+    ok, changes = syncer.run_once()
+    assert not ok and changes == 1
+    assert ph.records == {Record(A, "a.example.com", IP)}
+    assert saved(tmp_path)["piholes"]["http://p1"] == [
+        {"type": "A", "name": "a.example.com", "value": IP}
+    ]
+
+
+def test_healthcheck_empty_sync_interval_keeps_max_age(tmp_path):
+    health = tmp_path / "health"
+    main.touch(str(health))
+    old = time.time() - 400
+    os.utime(health, (old, old))
+    env = {"HEALTH_FILE": str(health), "SYNC_INTERVAL": "", "HEALTH_MAX_AGE": "600"}
+    assert main.healthcheck(env) == 0
+
+
+def test_main_empty_log_level_does_not_crash(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "")
+    monkeypatch.delenv("PIHOLE_URL", raising=False)
+    assert main.main(["--once"]) == 2
 
 
 BASE_ENV = {"PIHOLE_URL": "http://p1", "TARGET_IP": IP}
