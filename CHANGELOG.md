@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 2.0.4
 
 ### Fixed
 - Failed Pi-hole record writes now fail the sync cycle instead of leaving the health check green and `--once` exiting with `0`. Repeated write failures are deduplicated in the log, and adding a replacement record is skipped if deleting the previous record failed.
